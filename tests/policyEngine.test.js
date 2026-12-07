@@ -6,6 +6,7 @@ import {
     UPOWER_WARNING,
     detectPolicyConflicts,
     isPowerReadingComplete,
+    isSleepAction,
     resolveLidDecision,
     resolvePowerSource,
     resolvePowerState,
@@ -458,6 +459,13 @@ test('detectPolicyConflicts: tailors hibernate warning for lid vs idle and chall
         true,
         'challenge suspend-then-hibernate explains auth requirement'
     );
+});
+
+test('isSleepAction: classifies logind sleep methods vs non-sleep lid actions', () => {
+    for (const action of ['suspend', 'suspend-then-hibernate', 'hybrid-sleep', 'hibernate'])
+        assertEqual(isSleepAction(action), true, `${action} is a sleep action`);
+    for (const action of ['nothing', 'system', 'lock', 'blank'])
+        assertEqual(isSleepAction(action), false, `${action} is not a sleep action`);
 });
 
 if (failed > 0) {
