@@ -136,12 +136,14 @@ function makeHarness({
 
     const profileCalls = [];
     const suspendCalls = [];
+    const notifications = [];
 
     const runtime = new PowerStatesRuntime({
         settings: extSettings,
         powerSettings,
         sessionSettings,
         autoInit: false,
+        notify: (_title, message) => notifications.push(message),
         profileOptions: {
             dbusCall: (_entry, profile, done) => {
                 profileCalls.push({ profile, done });
@@ -151,6 +153,7 @@ function makeHarness({
             inhibitTransport: (_req, done) => {
                 done({ close() {} }, null);
             },
+            inhibitRetryDebounceMs: 0,
         },
     });
     runtime.enable();
@@ -201,9 +204,21 @@ function makeHarness({
         g_name_owner: ':1.70',
         LidClosed: false,
         Docked: false,
+        BlockInhibited: 'handle-lid-switch',
+        nextSleepError: null,
         SuspendRemote(_interactive, cb) {
             suspendCalls.push('suspend');
-            cb?.([], null);
+            cb?.([], this.nextSleepError);
+        },
+        HibernateRemote(_interactive, cb) {
+            suspendCalls.push('hibernate');
+            cb?.([], this.nextSleepError);
+        },
+        emitBlockInhibited(value) {
+            this.BlockInhibited = value;
+            runtime._lidController._handleLoginPropertiesChanged(
+                makePropsChangedVariant({ BlockInhibited: new GLib.Variant('s', value) })
+            );
         },
         disconnect() {},
         disconnectSignal() {},
@@ -226,6 +241,7 @@ function makeHarness({
         loginProxy,
         profileCalls,
         suspendCalls,
+        notifications,
         reconcile(opts) {
             runtime._reconcile(runtime._upowerWatcher.getReading(), opts);
         },
@@ -552,6 +568,153 @@ function makeHarness({
     );
 
     model.destroy();
+    h.runtime.disable();
+})();
+
+// 7. Integration: Sleep-inhibitor auto-retry preserves across battery -> low-battery
+//    and re-evaluates live policy (suspend -> hibernate) when BlockInhibited clears
+(() => {
+    const inhibitErr = new Error(
+        'GDBus.Error:org.freedesktop.login1.BlockedByInhibitorLock: Operation inhibited'
+    );
+    const h = makeHarness({
+        configure: s => {
+            s.set_string('battery-lid-action', 'suspend');
+            s.set_string('low-battery-lid-action', 'hibernate');
+        },
+    });
+    h.runtime._capabilities.canHibernate = true;
+
+    // Start on battery with lid open, then close lid while sleep is inhibited
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+    h.displayProxy.WarningLevel = UPOWER_WARNING.NONE;
+    h.displayProxy.Percentage = 40;
+    h.reconcile({ isInitialStartup: true });
+
+    h.loginProxy.BlockInhibited = 'sleep:handle-lid-switch';
+    h.loginProxy.nextSleepError = inhibitErr;
+    h.runtime._lidController.notifyLidClosed(true);
+    drainMicrotasks();
+
+    assertEqual(h.suspendCalls.length, 1, 'initial battery lid-close attempted suspend');
+    assertEqual(h.suspendCalls[0], 'suspend', 'initial call was suspend');
+    assertEqual(
+        h.runtime._lidController.hasPendingSleepRetry,
+        true,
+        'BlockedByInhibitorLock armed pending sleep retry'
+    );
+    assertEqual(h.notifications.length, 1, 'user notified once when blocked');
+
+    // Battery drops into Low Battery while inhibitor is still active -> retry preserved
+    // without re-firing into the active lock or emitting a duplicate notification
+    h.displayProxy.WarningLevel = UPOWER_WARNING.LOW;
+    h.displayProxy.Percentage = 15;
+    h.reconcile();
+    drainMicrotasks();
+    assertEqual(
+        h.runtime._lidController.hasPendingSleepRetry,
+        true,
+        'battery -> low-battery preserved pending sleep retry'
+    );
+    assertEqual(h.suspendCalls.length, 1, 'did not redundantly call sleep while inhibited');
+    assertEqual(h.notifications.length, 1, 'no duplicate notification on battery -> low-battery');
+
+    // Sleep inhibitor clears -> re-evaluates live low-battery policy and invokes Hibernate!
+    h.loginProxy.nextSleepError = null;
+    h.loginProxy.emitBlockInhibited('handle-lid-switch');
+    drainMicrotasks();
+
+    assertEqual(h.suspendCalls.length, 2, 'clearing BlockInhibited triggered live retry');
+    assertEqual(h.suspendCalls[1], 'hibernate', 'retry re-evaluated low-battery policy -> hibernate');
+    assertEqual(
+        h.runtime._lidController.hasPendingSleepRetry,
+        false,
+        'pending sleep retry cleared after successful hibernate'
+    );
+    h.runtime.disable();
+})();
+
+// 8. Integration: Pending sleep-inhibitor retry auto-cancels on AC plug-in, redock,
+//    and active lid settings edit, while ignoring inactive-state edits
+(() => {
+    const inhibitErr = new Error(
+        'GDBus.Error:org.freedesktop.login1.BlockedByInhibitorLock: Operation inhibited'
+    );
+    const h = makeHarness({
+        configure: s => {
+            s.set_string('ac-lid-action', 'nothing');
+            s.set_string('battery-lid-action', 'suspend');
+            s.set_boolean('battery-lid-ignore-external-monitor', false);
+        },
+    });
+
+    const armBatteryRetry = () => {
+        h.upowerProxy.OnBattery = true;
+        h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+        h.displayProxy.WarningLevel = UPOWER_WARNING.NONE;
+        h.reconcile();
+        h.runtime._lidController._externalMonitorConnected = false;
+        h.runtime._lidController.notifyLidClosed(false);
+        h.loginProxy.BlockInhibited = 'sleep:handle-lid-switch';
+        h.loginProxy.nextSleepError = inhibitErr;
+        h.runtime._lidController.notifyLidClosed(true);
+        drainMicrotasks();
+    };
+
+    // Initial startup on battery
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+    h.reconcile({ isInitialStartup: true });
+
+    // 8a. Inactive-state edit preserves retry; AC plug-in cancels it
+    armBatteryRetry();
+    const callsAfterArm1 = h.suspendCalls.length;
+    assertEqual(h.runtime._lidController.hasPendingSleepRetry, true, '8a: retry armed');
+
+    h.extSettings.set_string('ac-lid-action', 'lock');
+    assertEqual(
+        h.runtime._lidController.hasPendingSleepRetry,
+        true,
+        '8a: inactive ac-lid-action edit preserves battery sleep retry'
+    );
+
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.reconcile();
+    assertEqual(h.runtime._lidController.hasPendingSleepRetry, false, '8a: AC plug-in cancelled retry');
+    h.loginProxy.nextSleepError = null;
+    h.loginProxy.emitBlockInhibited('handle-lid-switch');
+    drainMicrotasks();
+    assertEqual(h.suspendCalls.length, callsAfterArm1, '8a: no suspend after AC plug-in');
+
+    // 8b. External monitor redock cancels retry
+    armBatteryRetry();
+    const callsAfterArm2 = h.suspendCalls.length;
+    assertEqual(h.runtime._lidController.hasPendingSleepRetry, true, '8b: retry armed');
+    h.runtime._lidController._externalMonitorConnected = true;
+    h.runtime._onExternalMonitorChanged(false, true);
+    assertEqual(h.runtime._lidController.hasPendingSleepRetry, false, '8b: redock cancelled retry');
+    h.loginProxy.nextSleepError = null;
+    h.loginProxy.emitBlockInhibited('handle-lid-switch');
+    drainMicrotasks();
+    assertEqual(h.suspendCalls.length, callsAfterArm2, '8b: no suspend after redock');
+
+    // 8c. Active settings edit changing effective lid action cancels retry
+    armBatteryRetry();
+    const callsAfterArm3 = h.suspendCalls.length;
+    assertEqual(h.runtime._lidController.hasPendingSleepRetry, true, '8c: retry armed');
+    h.extSettings.set_string('battery-lid-action', 'nothing');
+    assertEqual(
+        h.runtime._lidController.hasPendingSleepRetry,
+        false,
+        '8c: active battery-lid-action edit cancelled retry'
+    );
+    h.loginProxy.nextSleepError = null;
+    h.loginProxy.emitBlockInhibited('handle-lid-switch');
+    drainMicrotasks();
+    assertEqual(h.suspendCalls.length, callsAfterArm3, '8c: no suspend after policy changed to nothing');
+
     h.runtime.disable();
 })();
 

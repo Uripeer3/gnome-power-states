@@ -74,6 +74,8 @@ function makeFakeLoginProxy() {
         emitProps(entries) {
             if (entries.LidClosed instanceof GLib.Variant)
                 this.LidClosed = entries.LidClosed.deep_unpack();
+            if (entries.BlockInhibited instanceof GLib.Variant)
+                this.BlockInhibited = entries.BlockInhibited.deep_unpack();
             handlers['g-properties-changed']?.(this, makePropsChangedVariant(entries));
         },
     };
@@ -1072,6 +1074,282 @@ function makeFakeLoginProxy() {
     assertEqual(recCaps.canHibernate, false, 'challenge answer is NOT unattended-supported');
     assertEqual(recCaps.hibernateRequiresAuth, true, 'challenge answer sets hibernateRequiresAuth=true');
     assertEqual(recCaps.canSuspendThenHibernate, true, 'yes answer sets canSuspendThenHibernate=true');
+})();
+
+// 13. Regression: Event-driven BlockInhibited auto-retry on BlockedByInhibitorLock
+(() => {
+    const inhibitErr = new Error(
+        'GDBus.Error:org.freedesktop.login1.BlockedByInhibitorLock: Operation inhibited by "agent"'
+    );
+
+    const waitMs = ms => {
+        const loop = new GLib.MainLoop(null, false);
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            loop.quit();
+            return GLib.SOURCE_REMOVE;
+        });
+        loop.run();
+    };
+
+    // 13a. Blocked suspend waits passively on BlockInhibited, ignores non-sleep changes,
+    //      and retries cleanly once 'sleep' clears (even while handle-lid-switch stays held).
+    (() => {
+        const errors = [];
+        let shouldBlock = true;
+        const fakeLogin = makeFakeLoginProxy();
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        fakeLogin.SuspendRemote = function (_interactive, cb) {
+            this.suspendCalls++;
+            cb?.([], shouldBlock ? inhibitErr : null);
+        };
+
+        const lid = new LidController({
+            onLidCloseRequested: (gen, expectedState) => {
+                lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
+            },
+            onError: msg => errors.push(msg),
+            inhibitRetryDebounceMs: 0,
+            inhibitRetryMaxAttempts: 3,
+        });
+        lid._loginProxy = fakeLogin;
+        lid._sessionActive = true;
+        lid._inhibitorStream = { close() {} };
+        lid._refreshExternalMonitorState = () => Promise.resolve();
+        lid._loginPropId = fakeLogin.connect('g-properties-changed', (_p, changed) => {
+            lid._handleLoginPropertiesChanged(changed);
+        });
+
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13a: initial lid close invoked Suspend');
+        assertEqual(lid.hasPendingSleepRetry, true, '13a: BlockedByInhibitorLock arms pending retry');
+        assertEqual(errors.length, 1, '13a: user notified once on initial block');
+        assertEqual(
+            /will retry/i.test(errors[0]),
+            true,
+            '13a: initial notification mentions automatic retry'
+        );
+
+        // Non-sleep inhibitor change while 'sleep' is still present must NOT retry
+        fakeLogin.emitProps({
+            BlockInhibited: new GLib.Variant('s', 'sleep:shutdown:handle-lid-switch'),
+        });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13a: still blocked by sleep -> no premature retry');
+
+        // Sleep inhibitor clears (handle-lid-switch remains!) -> retries & succeeds
+        shouldBlock = false;
+        fakeLogin.emitProps({
+            BlockInhibited: new GLib.Variant('s', 'handle-lid-switch'),
+        });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 2, '13a: clearing sleep in BlockInhibited triggered retry');
+        assertEqual(lid.hasPendingSleepRetry, false, '13a: successful retry cleared pending state');
+        assertEqual(errors.length, 1, '13a: successful retry produced no extra notifications');
+        lid.destroy();
+    })();
+
+    // 13b. Mid-RPC release race: sleep lock clears BEFORE SuspendRemote error callback runs
+    (() => {
+        const pendingSuspendCallbacks = [];
+        const fakeLogin = makeFakeLoginProxy();
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        fakeLogin.SuspendRemote = function (_interactive, cb) {
+            this.suspendCalls++;
+            pendingSuspendCallbacks.push(cb);
+        };
+
+        const lid = new LidController({
+            onLidCloseRequested: (gen, expectedState) => {
+                lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
+            },
+            inhibitRetryDebounceMs: 0,
+        });
+        lid._loginProxy = fakeLogin;
+        lid._sessionActive = true;
+        lid._inhibitorStream = { close() {} };
+        lid._refreshExternalMonitorState = () => Promise.resolve();
+
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13b: first Suspend in flight');
+
+        // Lock clears mid-RPC before D-Bus error arrives
+        fakeLogin.BlockInhibited = 'handle-lid-switch';
+        pendingSuspendCallbacks.shift()([], inhibitErr);
+        drainMicrotasks();
+        assertEqual(
+            fakeLogin.suspendCalls,
+            2,
+            '13b: mid-RPC BlockInhibited clear immediately scheduled retry'
+        );
+        pendingSuspendCallbacks.shift()([], null);
+        assertEqual(lid.hasPendingSleepRetry, false, '13b: pending retry cleared after retry success');
+        lid.destroy();
+    })();
+
+    // 13c. Debounce coalescing: re-acquiring sleep lock during debounce cancels timer
+    //      without spending retry budget
+    (() => {
+        let shouldBlock = true;
+        const fakeLogin = makeFakeLoginProxy();
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        fakeLogin.SuspendRemote = function (_interactive, cb) {
+            this.suspendCalls++;
+            cb?.([], shouldBlock ? inhibitErr : null);
+        };
+
+        const lid = new LidController({
+            onLidCloseRequested: (gen, expectedState) => {
+                lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
+            },
+            inhibitRetryDebounceMs: 40,
+            inhibitRetryMaxAttempts: 1,
+        });
+        lid._loginProxy = fakeLogin;
+        lid._sessionActive = true;
+        lid._inhibitorStream = { close() {} };
+        lid._refreshExternalMonitorState = () => Promise.resolve();
+        lid._loginPropId = fakeLogin.connect('g-properties-changed', (_p, changed) => {
+            lid._handleLoginPropertiesChanged(changed);
+        });
+
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13c: initial Suspend blocked');
+
+        // App A releases, then App B immediately grabs sleep lock inside 40ms debounce
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        assertEqual(lid._inhibitRetryTimerId !== null, true, '13c: debounce timer started');
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'sleep:handle-lid-switch') });
+        assertEqual(lid._inhibitRetryTimerId, null, '13c: re-acquired sleep lock cancelled debounce');
+        waitMs(60);
+        assertEqual(fakeLogin.suspendCalls, 1, '13c: no wasted retry while App B holds sleep lock');
+
+        // App B finishes -> single retry budget still intact and succeeds!
+        shouldBlock = false;
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        waitMs(60);
+        assertEqual(fakeLogin.suspendCalls, 2, '13c: retry fired cleanly after App B released lock');
+        assertEqual(lid.hasPendingSleepRetry, false, '13c: pending state cleared');
+        lid.destroy();
+    })();
+
+    // 13d. Retry cap prevents infinite loops & avoids duplicate mid-retry notifications
+    (() => {
+        const errors = [];
+        const fakeLogin = makeFakeLoginProxy();
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        fakeLogin.SuspendRemote = function (_interactive, cb) {
+            this.suspendCalls++;
+            // Simulate a competing app holding/re-acquiring sleep right when Suspend runs
+            this.BlockInhibited = 'sleep:handle-lid-switch';
+            cb?.([], inhibitErr);
+        };
+
+        const lid = new LidController({
+            onLidCloseRequested: (gen, expectedState) => {
+                lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
+            },
+            onError: msg => errors.push(msg),
+            inhibitRetryDebounceMs: 0,
+            inhibitRetryMaxAttempts: 2,
+        });
+        lid._loginProxy = fakeLogin;
+        lid._sessionActive = true;
+        lid._inhibitorStream = { close() {} };
+        lid._refreshExternalMonitorState = () => Promise.resolve();
+        lid._loginPropId = fakeLogin.connect('g-properties-changed', (_p, changed) => {
+            lid._handleLoginPropertiesChanged(changed);
+        });
+
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13d: initial attempt');
+        assertEqual(errors.length, 1, '13d: 1 initial notification');
+
+        // Retry #1 blocked -> NO duplicate notification
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 2, '13d: retry #1 ran');
+        assertEqual(errors.length, 1, '13d: intermediate blocked retry did not spam notification');
+        assertEqual(lid.hasPendingSleepRetry, true, '13d: still armed after retry #1');
+
+        // Retry #2 blocked -> hits cap (2), notifies once more, disarms
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 3, '13d: retry #2 ran');
+        assertEqual(lid.hasPendingSleepRetry, false, '13d: disarmed after reaching max retry cap');
+        assertEqual(errors.length, 2, '13d: final cap-reached notification emitted');
+        assertEqual(/still blocked/i.test(errors[1]), true, '13d: final notification explains still blocked');
+
+        // Further clears do not fire again
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 3, '13d: no further retries after cap reached');
+        lid.destroy();
+    })();
+
+    // 13e. Cancellation on lid open, PrepareForSleep(true), and non-inhibitor errors
+    (() => {
+        const fakeLogin = makeFakeLoginProxy();
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        let nextError = inhibitErr;
+        fakeLogin.SuspendRemote = function (_interactive, cb) {
+            this.suspendCalls++;
+            cb?.([], nextError);
+        };
+
+        const lid = new LidController({
+            onLidCloseRequested: (gen, expectedState) => {
+                lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
+            },
+            inhibitRetryDebounceMs: 0,
+        });
+        lid._loginProxy = fakeLogin;
+        lid._sessionActive = true;
+        lid._inhibitorStream = { close() {} };
+        lid._refreshExternalMonitorState = () => Promise.resolve();
+        lid._loginPropId = fakeLogin.connect('g-properties-changed', (_p, changed) => {
+            lid._handleLoginPropertiesChanged(changed);
+        });
+
+        // Lid open cancels retry
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(lid.hasPendingSleepRetry, true, '13e: armed before lid open');
+        lid.notifyLidClosed(false);
+        assertEqual(lid.hasPendingSleepRetry, false, '13e: lid open cancelled pending retry');
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 1, '13e: BlockInhibited clear after lid open does not retry');
+
+        // PrepareForSleep(true) cancels retry so wake never re-suspends
+        fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(lid.hasPendingSleepRetry, true, '13e: armed before external sleep');
+        lid._handlePrepareForSleep(true);
+        assertEqual(lid.hasPendingSleepRetry, false, '13e: PrepareForSleep(true) cancelled pending retry');
+        lid._handlePrepareForSleep(false);
+        fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
+        drainMicrotasks();
+        assertEqual(fakeLogin.suspendCalls, 2, '13e: wake + BlockInhibited clear does not re-suspend');
+
+        // Non-inhibitor errors (OperationInProgress / unrelated 'block device') must NOT arm retry
+        lid.notifyLidClosed(false);
+        nextError = new Error('GDBus.Error:org.freedesktop.login1.OperationInProgress: Busy');
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(lid.hasPendingSleepRetry, false, '13e: OperationInProgress does not arm inhibit retry');
+
+        lid.notifyLidClosed(false);
+        nextError = new Error('No swap block device available');
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(lid.hasPendingSleepRetry, false, '13e: unrelated "block device" error does not arm retry');
+        lid.destroy();
+    })();
 })();
 
 if (failed > 0) {
