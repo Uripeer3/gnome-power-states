@@ -718,6 +718,81 @@ function makeHarness({
     h.runtime.disable();
 })();
 
+// 9. Integration: Inactive logind session (VT switch / unlock race) defers profile writes
+//    instead of hitting Polkit Unauthorized, then replays once Session.Active returns true
+(() => {
+    const h = makeHarness({
+        configure: s => {
+            s.set_string('battery-power-profile', 'balanced');
+            s.set_string('ac-power-profile', 'performance');
+        },
+    });
+
+    // Attach a canonical session proxy so isSessionInactive tracks Session.Active
+    h.runtime._lidController._sessionProxy = { disconnect() {} };
+    h.runtime._lidController._sessionActive = true;
+
+    // Start on battery (balanced already active -> no write needed)
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+    h.reconcile({ isInitialStartup: true });
+    assertEqual(h.profileCalls.length, 0, '9: battery starts already balanced');
+
+    // VT switch / session becomes inactive, then AC is plugged in while inactive
+    h.runtime._lidController._handleSessionActiveChanged(false);
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.reconcile();
+    assertEqual(
+        h.profileCalls.length,
+        0,
+        '9: AC transition while session inactive does NOT call setProfile (avoids Polkit Unauthorized)'
+    );
+
+    // Session becomes active again -> deferred AC 'performance' replays automatically!
+    h.runtime._lidController._handleSessionActiveChanged(true);
+    assertEqual(h.profileCalls.length, 1, '9: returning to active session replayed deferred profile');
+    assertEqual(h.profileCalls[0].profile, 'performance', '9: replayed profile is performance');
+    h.profileCalls[0].done(null);
+    h.ppdEntry.proxy.ActiveProfile = 'performance';
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'performance') })
+    );
+
+    // Manual override during active session must survive an inactive -> active round-trip
+    // when no physical power transition occurred while inactive
+    h.ppdEntry.proxy.ActiveProfile = 'balanced';
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'balanced') })
+    );
+    h.runtime._lidController._handleSessionActiveChanged(false);
+    h.runtime._lidController._handleSessionActiveChanged(true);
+    assertEqual(
+        h.profileCalls.length,
+        1,
+        '9: manual override preserved across inactive->active when power state did not change'
+    );
+
+    // If canonical session proxy could not attach (_sessionProxy === null), profile writes
+    // must NOT be permanently blocked (fail-open for profiles, unlike lid inhibition)
+    h.runtime._lidController._sessionProxy = null;
+    h.runtime._lidController._sessionActive = false;
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+    h.reconcile();
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.reconcile();
+    assertEqual(
+        h.profileCalls.length,
+        2,
+        '9: missing canonical session proxy still allows normal profile switching'
+    );
+    h.profileCalls[1].done(null);
+
+    h.runtime.disable();
+})();
+
 drainMicrotasks();
 
 if (failed > 0) {

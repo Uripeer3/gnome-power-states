@@ -240,19 +240,27 @@ function makeFakeLoginProxy() {
         },
     });
     assertEqual(lid.sessionActive, false, 'unresolved session starts inactive');
+    assertEqual(
+        lid.isSessionInactive,
+        false,
+        'unresolved session without sessionProxy is not reported as positively inactive'
+    );
     lid.setInhibitDesired(true, 'Test');
     assertEqual(transportCalls, 0, 'refuses FD acquisition before session Active===true');
 
     // Fast-user-switch deactivation clears desired flags and closes BOTH streams
     let lidFdClosed = false;
     let sleepFdClosed = false;
+    lid._sessionProxy = { disconnect() {} };
     lid._sessionActive = true;
+    assertEqual(lid.isSessionInactive, false, 'active attached session is not inactive');
     lid._wantInhibitor = true;
     lid._wantSleepDelay = true;
     lid._inhibitorStream = { close() { lidFdClosed = true; } };
     lid._sleepDelayStream = { close() { sleepFdClosed = true; } };
     lid._handleSessionActiveChanged(false);
 
+    assertEqual(lid.isSessionInactive, true, 'inactive attached session reports isSessionInactive=true');
     assertEqual(lid._wantInhibitor, false, 'fast switch clears _wantInhibitor');
     assertEqual(lid._wantSleepDelay, false, 'fast switch clears _wantSleepDelay');
     assertEqual(lidFdClosed, true, 'fast switch closes lid FD');
