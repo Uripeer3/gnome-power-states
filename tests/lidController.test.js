@@ -1300,6 +1300,7 @@ function makeFakeLoginProxy() {
 
     // 13e. Cancellation on lid open, PrepareForSleep(true), and non-inhibitor errors
     (() => {
+        const errors = [];
         const fakeLogin = makeFakeLoginProxy();
         fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
         let nextError = inhibitErr;
@@ -1312,6 +1313,7 @@ function makeFakeLoginProxy() {
             onLidCloseRequested: (gen, expectedState) => {
                 lid.executeAction('suspend', { expectedGeneration: gen, expectedState });
             },
+            onError: msg => errors.push(msg),
             inhibitRetryDebounceMs: 0,
         });
         lid._loginProxy = fakeLogin;
@@ -1332,30 +1334,57 @@ function makeFakeLoginProxy() {
         drainMicrotasks();
         assertEqual(fakeLogin.suspendCalls, 1, '13e: BlockInhibited clear after lid open does not retry');
 
-        // PrepareForSleep(true) cancels retry so wake never re-suspends
+        // PrepareForSleep(true) cancels retry AND skips redundant Suspend when lid closes mid-sleep
         fakeLogin.BlockInhibited = 'sleep:handle-lid-switch';
         lid.notifyLidClosed(true);
         drainMicrotasks();
         assertEqual(lid.hasPendingSleepRetry, true, '13e: armed before external sleep');
         lid._handlePrepareForSleep(true);
         assertEqual(lid.hasPendingSleepRetry, false, '13e: PrepareForSleep(true) cancelled pending retry');
+        lid.notifyLidClosed(false);
+        const errorsBeforeMidSleep = errors.length;
+        lid.notifyLidClosed(true);
+        drainMicrotasks();
+        assertEqual(
+            fakeLogin.suspendCalls,
+            2,
+            '13e: lid close while _preparingForSleep=true skips redundant Suspend call'
+        );
+        assertEqual(
+            errors.length,
+            errorsBeforeMidSleep,
+            '13e: lid close while _preparingForSleep=true emits no error notification'
+        );
         lid._handlePrepareForSleep(false);
         fakeLogin.emitProps({ BlockInhibited: new GLib.Variant('s', 'handle-lid-switch') });
         drainMicrotasks();
         assertEqual(fakeLogin.suspendCalls, 2, '13e: wake + BlockInhibited clear does not re-suspend');
 
-        // Non-inhibitor errors (OperationInProgress / unrelated 'block device') must NOT arm retry
+        // OperationInProgress (e.g. Suspend clicked 100ms before lid close, prior to PrepareForSleep)
+        // must neither arm a retry nor show a false error notification
         lid.notifyLidClosed(false);
         nextError = new Error('GDBus.Error:org.freedesktop.login1.OperationInProgress: Busy');
+        const errorsBeforeOpInProg = errors.length;
         lid.notifyLidClosed(true);
         drainMicrotasks();
         assertEqual(lid.hasPendingSleepRetry, false, '13e: OperationInProgress does not arm inhibit retry');
+        assertEqual(
+            errors.length,
+            errorsBeforeOpInProg,
+            '13e: OperationInProgress emits no false error notification'
+        );
 
+        // Unrelated error containing "block" (e.g. swap block device) still notifies & does NOT arm retry
         lid.notifyLidClosed(false);
         nextError = new Error('No swap block device available');
         lid.notifyLidClosed(true);
         drainMicrotasks();
         assertEqual(lid.hasPendingSleepRetry, false, '13e: unrelated "block device" error does not arm retry');
+        assertEqual(
+            errors.length,
+            errorsBeforeOpInProg + 1,
+            '13e: genuine non-OperationInProgress error still notifies user'
+        );
         lid.destroy();
     })();
 })();
