@@ -683,9 +683,52 @@ function makeFakeLoginProxy() {
         holdReleases++;
     };
 
+    // 3. Split-signal hold release with NO deferred write (_inFlightWrite === null):
+    //    Signal 2 restoring base_profile must NOT be misclassified as manual override,
+    //    AND consuming it clears _holdReleaseUntilUs so a subsequent manual click IS detected!
+    legacyEntry.proxy.ActiveProfileHolds = [
+        { ApplicationId: new GLib.Variant('s', 'com.feralinteractive.GameMode') },
+    ];
+    legacyEntry.proxy.ActiveProfile = 'performance';
+    prof._handlePropertiesChanged(
+        makePropsChangedVariant({
+            ActiveProfileHolds: new GLib.Variant('aa{sv}', []),
+            ActiveProfile: new GLib.Variant('s', 'performance'),
+        })
+    );
+    legacyEntry.proxy.ActiveProfileHolds = [];
+    prof._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfileHolds: new GLib.Variant('aa{sv}', []) })
+    );
+    assertEqual(prof._inFlightWrite, null, 'no deferred write in flight on steady-state hold release');
+    legacyEntry.proxy.ActiveProfile = 'balanced';
+    prof._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'balanced') })
+    );
+    assertEqual(
+        externalChanges,
+        extHoldBefore,
+        'split-signal base_profile restore with no in-flight write is NOT treated as manual override'
+    );
+    assertEqual(
+        prof._holdReleaseUntilUs,
+        0,
+        'hold-release window cleared once single base_profile restore echo was consumed'
+    );
+    legacyEntry.proxy.ActiveProfile = 'power-saver';
+    prof._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'power-saver') })
+    );
+    assertEqual(
+        externalChanges,
+        extHoldBefore + 1,
+        'immediate manual Quick Settings click after base_profile restore IS detected'
+    );
+    const extAfterHoldSplit = externalChanges;
+
     // Regression: Combined PropertiesChanged (ActiveProfile + PerformanceDegraded: '')
     // MUST still consume the expected echo so later manual selections are never misclassified!
-    const extBefore = externalChanges;
+    const extBefore = extAfterHoldSplit;
     const appBefore = applied.length;
     prof.setProfile('performance', { notifyStateLabel: 'Plugged In' });
     legacyEntry.proxy.ActiveProfile = 'performance';

@@ -793,6 +793,96 @@ function makeHarness({
     h.runtime.disable();
 })();
 
+// 10. Integration: Deferred profile replays survive transiently incomplete UPower readings
+//     on both Session.Active reactivation and external app-hold release
+(() => {
+    const h = makeHarness({
+        configure: s => {
+            s.set_string('ac-power-profile', 'performance');
+            s.set_string('battery-power-profile', 'power-saver');
+            s.set_string('low-battery-power-profile', 'power-saver');
+        },
+    });
+
+    h.runtime._lidController._sessionProxy = { disconnect() {} };
+    h.runtime._lidController._sessionActive = true;
+
+    // Start on AC ('performance')
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.reconcile({ isInitialStartup: true });
+    assertEqual(h.profileCalls.length, 1, '10: AC applied performance');
+    h.profileCalls[0].done(null);
+    h.ppdEntry.proxy.ActiveProfile = 'performance';
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'performance') })
+    );
+
+    // 10a. Unplug while session inactive -> deferred; then session activates while UPower
+    //      DisplayDevice warning level is transiently UNKNOWN (incomplete reading!)
+    h.runtime._lidController._handleSessionActiveChanged(false);
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.DISCHARGING;
+    h.displayProxy.WarningLevel = UPOWER_WARNING.NONE;
+    h.reconcile();
+    assertEqual(h.profileCalls.length, 1, '10a: battery profile deferred while session inactive');
+
+    h.displayProxy.WarningLevel = UPOWER_WARNING.UNKNOWN;
+    h.runtime._lidController._handleSessionActiveChanged(true);
+    assertEqual(h.profileCalls.length, 1, '10a: incomplete UPower reading deferred replay cleanly');
+
+    // UPower reading completes -> deferred battery profile replays automatically!
+    h.displayProxy.WarningLevel = UPOWER_WARNING.NONE;
+    h.reconcile();
+    assertEqual(
+        h.profileCalls.length,
+        2,
+        '10a: deferred inactive-session profile replayed once UPower reading completed'
+    );
+    assertEqual(h.profileCalls[1].profile, 'power-saver', '10a: replayed power-saver');
+    h.profileCalls[1].done(null);
+    h.ppdEntry.proxy.ActiveProfile = 'power-saver';
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfile: new GLib.Variant('s', 'power-saver') })
+    );
+
+    // 10b. External app hold defers AC profile -> hold releases while UPower reading is
+    //      transiently incomplete -> replays once UPower reading completes!
+    h.ppdEntry.proxy.ActiveProfileHolds = [
+        { ApplicationId: new GLib.Variant('s', 'com.feralinteractive.GameMode') },
+    ];
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfileHolds: new GLib.Variant('aa{sv}', []) })
+    );
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.reconcile();
+    assertEqual(h.profileCalls.length, 2, '10b: AC profile deferred while app hold active');
+
+    // Hold releases while UPower reading is temporarily incomplete (disconnecting/reconnecting)
+    h.upowerProxy.OnBattery = true;
+    h.displayProxy.WarningLevel = UPOWER_WARNING.UNKNOWN;
+    h.ppdEntry.proxy.ActiveProfileHolds = [];
+    h.runtime._profileController._handlePropertiesChanged(
+        makePropsChangedVariant({ ActiveProfileHolds: new GLib.Variant('aa{sv}', []) })
+    );
+    assertEqual(h.profileCalls.length, 2, '10b: incomplete UPower reading did not drop hold replay');
+
+    h.upowerProxy.OnBattery = false;
+    h.displayProxy.State = UPOWER_DEVICE_STATE.CHARGING;
+    h.displayProxy.WarningLevel = UPOWER_WARNING.NONE;
+    h.reconcile();
+    assertEqual(
+        h.profileCalls.length,
+        3,
+        '10b: deferred hold-release profile replayed once UPower reading completed'
+    );
+    assertEqual(h.profileCalls[2].profile, 'performance', '10b: replayed performance');
+    h.profileCalls[2].done(null);
+
+    h.runtime.disable();
+})();
+
 drainMicrotasks();
 
 if (failed > 0) {
